@@ -43,7 +43,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from paths import DATA_DIR as REPO_DATA_DIR
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -767,6 +767,8 @@ _ALO_SPEC_ALL_LABELS = frozenset(["Местоположение"] + [label for l
 _ALO_SPEC_STOP_PREFIXES = (
     "Актуализирана", "Публикувана", "Контакт с подателя", "Допълнителна информация",
     "Подобни обяви", "Обява №", "Обява от", "Цена",
+    # Banner rendered under the table on an expired listing.
+    "Внимание", "Действия с обявата",
 )
 # Guards against an unbounded join if stop-marker detection above somehow
 # fails to fire (e.g. a genuinely new section label this list doesn't
@@ -861,7 +863,8 @@ def extract_specs_alo(html):
 
     specs = {}
     for key in ("property_type_raw", "construction_type", "completion_status", "floor_qualifier"):
-        if raw.get(key):
+        # "-" is alo.bg's placeholder for an empty row.
+        if raw.get(key) and raw[key].strip(" -"):
             specs[key] = raw[key]
 
     if raw.get("_sqm_raw"):
@@ -895,7 +898,13 @@ def extract_specs_alo(html):
         # phrase in every real sample seen ("Асансьор", "Необзаведен",
         # "ТЕЦ"), so splitting on whitespace is safe here even though it
         # would be wrong for genuinely multi-word values.
-        features = [f for f in raw["_features_raw"].split(" ") if f]
+        # On the live page each tag is its own span, and several are
+        # multi-word ("До ключ", "Локално отопление"), so read the spans and
+        # only fall back to whitespace splitting when there are none.
+        features = [
+            span.get_text(" ", strip=True) for span in soup.select("span.ads-params-multi")
+            if span.get_text(strip=True)
+        ] or [f for f in raw["_features_raw"].split(" ") if f]
         if features:
             specs["features"] = features
             feature_text = " ".join(features)
@@ -966,18 +975,35 @@ def _alo_contact_from_container(container):
         href = a["href"].strip()
         if not href or href.startswith(("mailto:", "tel:", "#")):
             continue
-        if "alo.bg" in href.lower():
+        # Resolve against alo.bg first: the storefront link is relative
+        # ("/users/<name>"). A bare domain ("endreva-houses.com") is a host,
+        # not a path.
+        if not urlparse(href).scheme and re.match(r"^[\w-]+(\.[\w-]+)+(/|$)", href):
+            href = f"https://{href}"
+        url = urljoin("https://www.alo.bg/", href)
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or not host:
+            continue
+        if host == "alo.bg" or host.endswith(".alo.bg"):
             # The poster's own storefront page on this portal, not their
             # real external site - see this function's own comment.
             continue
-        website = href if href.startswith("http") else f"https://{href.lstrip('/')}"
+        website = url
         break
     if website:
         contact["agency_website"] = website
 
-    lines = [ln.strip() for ln in container.get_text("\n", strip=True).split("\n") if ln.strip()]
+    # The live page has a dedicated name row. When it holds only the
+    # "<user>.alo.bg" link there is no name - don't pick up a button label.
+    name_row = container.select_one("div.ap-name-row")
+    name_source = name_row if name_row is not None else container
+    lines = [ln.strip() for ln in name_source.get_text("\n", strip=True).split("\n") if ln.strip()]
     for line in lines:
         if line in _ALO_CONTACT_SKIP_LINES:
+            continue
+        if line.startswith("в alo.bg от"):
+            # "Member since" badge next to the name.
             continue
         if re.match(r"^\d", line):
             # Phone-number-shaped (or otherwise numeric) line, e.g. the
@@ -1310,8 +1336,60 @@ def _imoti_bg_nested_dicts(candidate):
     return nested
 
 
+def _imoti_bg_dom_specs(html):
+    """Specs from the visible page: the "Особености" feature lists and the
+    details table. Live pages carry no ld+json at all."""
+    soup = BeautifulSoup(html, "html.parser")
+    groups = {}
+    for title in soup.select("span.feature_title"):
+        ul = title.find_next_sibling("ul")
+        if ul:
+            groups[title.get_text(strip=True)] = [li.get_text(" ", strip=True) for li in ul.find_all("li")]
+    table = {}
+    for row in soup.select("table.details_table tr"):
+        cells = row.find_all("td")
+        if len(cells) > 1:
+            table[cells[0].get_text(" ", strip=True)] = cells[1].get_text(" ", strip=True)
+    if not groups and not table:
+        return {}
+
+    specs = {}
+    heading = soup.select_one("h4.ttitle")
+    if heading and heading.get_text(strip=True):
+        specs["property_type_raw"] = heading.get_text(" ", strip=True)
+    m = re.match(r"([\d\s]+(?:[.,]\d+)?)\s*кв", table.get("Площ", ""))
+    if m:
+        specs["sqm"] = round(float(re.sub(r"\s", "", m.group(1)).replace(",", ".")))
+    floor = table.get("Етаж", "")  # "3 от 7", "партер", "партер от 4"
+    if floor.lower().startswith("партер"):
+        specs["floor_qualifier"] = "Партер"
+    else:
+        m = re.match(r"(-?\d+)", floor)
+        if m:
+            specs["floor_number"] = int(m.group(1))
+
+    for title, key in (("Строителство", "construction_type"), ("Състояние", "completion_status")):
+        if groups.get(title):
+            specs[key] = ", ".join(groups[title])
+    furnishing = " ".join(groups.get("Обзавеждане", [])).lower()
+    if furnishing in ("да", "не"):
+        specs["furnished"] = furnishing == "да"
+    heating = groups.get("Отопление", [])
+    features = heating + groups.get("Допълнителна информация", [])
+    if features:
+        specs["features"] = features
+    if any(_IMOTI_BG_FEATURE_ELEVATOR_RE.search(f) for f in features):
+        specs["has_elevator"] = True
+    if any(_IMOTI_BG_FEATURE_HEATING_RE.search(f) for f in heating):
+        specs["has_central_heating"] = True
+    return specs
+
+
 def extract_specs_imoti_bg(html):
     try:
+        dom = _imoti_bg_dom_specs(html)
+        if dom:
+            return dom
         candidates = _imoti_bg_ld_json_candidates(html)
     except Exception:
         return None
@@ -1417,18 +1495,47 @@ _BAZAR_SPEC_LABELS = [
     ("Квадратура", "_sqm_raw"),
     ("Вид строителство", "construction_type"),
     ("Етаж", "_floor_number_raw"),
+    ("Етап на строеж", "completion_status"),
+    ("Година", "_built_year_raw"),
+    ("Особености", "_features_raw"),
+    ("ТЕЦ", "_district_heating_raw"),
 ]
 # "Тип сделка" and "Цена на кв.м." are recognized labels purely so they
 # correctly terminate whatever row precedes them (same role "Местоположение"
 # plays in _ALO_SPEC_ALL_LABELS) - neither is ever stored, see the comment
 # above.
 _BAZAR_SPEC_ALL_LABELS = frozenset(
-    ["Тип сделка", "Цена на кв.м."] + [label for label, _ in _BAZAR_SPEC_LABELS]
+    ["Тип сделка", "Цена на кв.м.", "Брой етажи", "Газ"] + [label for label, _ in _BAZAR_SPEC_LABELS]
 )
 _BAZAR_SPEC_MAX_VALUE_LINES = 2
 
 _BAZAR_SQM_VALUE_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
 _BAZAR_FLOOR_NUMBER_VALUE_RE = re.compile(r"(\d+)")
+
+
+# Some bazar.bg pages write a label with a Latin look-alike letter ("Eтаж"
+# with a Latin E), which never matches the Cyrillic label.
+_BAZAR_HOMOGLYPHS = str.maketrans("ABEKMHOPCTXaeopcx", "АВЕКМНОРСТХаеорсх")
+
+
+def _bazar_label(line):
+    """The line as a Cyrillic label if it is one, otherwise None."""
+    candidate = line.translate(_BAZAR_HOMOGLYPHS)
+    return candidate if candidate in _BAZAR_SPEC_ALL_LABELS else None
+
+
+def _bazar_spec_rows(soup):
+    """label -> value from the page's own label/value <div> pairs."""
+    rows = {}
+    for row in soup.select("div.productInfo"):
+        cells = row.find_all("div", recursive=False)
+        if len(cells) < 2:
+            continue
+        label = _bazar_label(cells[0].get_text(" ", strip=True))
+        value = cells[1].get_text(" ", strip=True)
+        if label and value:
+            rows.setdefault(label, value)
+    return rows
 
 
 def _bazar_spec_value(lines, start_idx):
@@ -1440,7 +1547,7 @@ def _bazar_spec_value(lines, start_idx):
     i = start_idx
     while i < len(lines) and len(collected) < _BAZAR_SPEC_MAX_VALUE_LINES:
         line = lines[i]
-        if line in _BAZAR_SPEC_ALL_LABELS:
+        if _bazar_label(line):
             break
         collected.append(line)
         i += 1
@@ -1456,21 +1563,29 @@ def extract_specs_bazar(html):
     lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
 
     raw = {}
-    for i, line in enumerate(lines):
-        for label, key in _BAZAR_SPEC_LABELS:
-            if line == label and key not in raw:
-                value = _bazar_spec_value(lines, i + 1)
-                if value:
-                    raw[key] = value
-                break
+    rows = _bazar_spec_rows(soup)
+    if rows:
+        raw = {key: rows[label] for label, key in _BAZAR_SPEC_LABELS if label in rows}
+    else:
+        # No recognised markup: fall back to label/value text lines.
+        for i, line in enumerate(lines):
+            for label, key in _BAZAR_SPEC_LABELS:
+                if _bazar_label(line) == label and key not in raw:
+                    value = _bazar_spec_value(lines, i + 1)
+                    if value:
+                        raw[key] = value
+                    break
 
     if not raw:
         return None
 
     specs = {}
-    for key in ("property_type_raw", "construction_type"):
+    for key in ("property_type_raw", "construction_type", "completion_status"):
         if raw.get(key):
             specs[key] = raw[key]
+    if "property_type_raw" in specs:
+        # The value repeats the town ("2-стаен гр. София").
+        specs["property_type_raw"] = re.sub(r"\s+(гр|с)\.\s.*$", "", specs["property_type_raw"])
 
     if raw.get("_sqm_raw"):
         m = _BAZAR_SQM_VALUE_RE.search(raw["_sqm_raw"])
@@ -1483,7 +1598,34 @@ def extract_specs_bazar(html):
     if raw.get("_floor_number_raw"):
         m = _BAZAR_FLOOR_NUMBER_VALUE_RE.search(raw["_floor_number_raw"])
         if m:
-            specs["floor_number"] = int(m.group(1))
+            # Sellers sometimes type the construction year into the floor row.
+            if int(m.group(1)) <= 100:
+                specs["floor_number"] = int(m.group(1))
+        elif raw["_floor_number_raw"].strip().lower() == "партер":
+            specs["floor_qualifier"] = "Партер"
+
+    if raw.get("_built_year_raw"):
+        m = re.match(r"(\d{4})\b", raw["_built_year_raw"])
+        if m and 1800 <= int(m.group(1)) <= 2100:
+            specs["built_year"] = int(m.group(1))
+
+    if raw.get("_features_raw"):
+        features = [f.strip() for f in raw["_features_raw"].split(",") if f.strip()]
+        if features:
+            specs["features"] = features
+            feature_text = " ".join(features)
+            if _ALO_FEATURE_ELEVATOR_RE.search(feature_text):
+                specs["has_elevator"] = True
+            if _ALO_FEATURE_UNFURNISHED_RE.search(feature_text):
+                specs["furnished"] = False
+            elif _ALO_FEATURE_FURNISHED_RE.search(feature_text):
+                specs["furnished"] = True
+            if _ALO_FEATURE_HEATING_RE.search(feature_text):
+                specs["has_central_heating"] = True
+
+    district_heating = raw.get("_district_heating_raw", "").strip().lower()
+    if district_heating in ("да", "не"):
+        specs["has_central_heating"] = district_heating == "да"
 
     return specs or None
 
@@ -1509,6 +1651,12 @@ def _imoti_bg_org_candidates(node):
 
 def extract_contact_imoti_bg(html):
     try:
+        # The poster block's heading: an agency name, or "Частно лице" for a
+        # private seller. Agencies have no external website on the page.
+        heading = BeautifulSoup(html, "html.parser").select_one("div.block-info h3")
+        name = heading.get_text(" ", strip=True) if heading else ""
+        if name:
+            return None if name == "Частно лице" else {"agency_name": name}
         candidates = _imoti_bg_ld_json_candidates(html)
     except Exception:
         return None
