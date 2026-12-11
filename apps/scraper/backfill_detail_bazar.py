@@ -236,7 +236,9 @@ def main():
             if specs:
                 if specs.get("sqm") and not latest.get("sqm"):
                     latest["sqm"] = specs["sqm"]
-                for field in ("property_type_raw", "construction_type", "floor_number"):
+                for field in ("property_type_raw", "construction_type", "floor_number", "floor_qualifier",
+                              "completion_status", "built_year", "features", "has_elevator",
+                              "furnished", "has_central_heating"):
                     if field in specs:
                         latest[field] = specs[field]
             # Agency name + real (or plausibly imot.bg-hosted) agency

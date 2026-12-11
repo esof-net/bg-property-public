@@ -449,15 +449,9 @@ def fetch_listings():
         if specs:
             if specs.get("sqm") and not l.get("sqm"):
                 l["sqm"] = specs["sqm"]
-            # Only the fields extract_specs_imoti_bg() can actually
-            # produce (see its own comment in geo_utils.py) - unlike
-            # scraper_alo.py's identically-shaped loop, this deliberately
-            # does NOT list construction_type/built_year/completion_status/
-            # floor_number/floor_qualifier: no core schema.org vocabulary
-            # covers them, so extract_specs_imoti_bg() never sets them,
-            # and listing them here would be dead, misleading code -
-            # claiming a copy this scraper never actually performs.
-            for field in ("property_type_raw", "features", "has_elevator", "furnished", "has_central_heating"):
+            for field in ("property_type_raw", "construction_type", "completion_status",
+                          "floor_number", "floor_qualifier", "features", "has_elevator",
+                          "furnished", "has_central_heating"):
                 if field in specs:
                     l[field] = specs[field]
         # Agency name + real external agency website - deliberately no
@@ -522,8 +516,7 @@ def save_history(history):
 #
 # specs/contact fields (added 2026-09-24, same reasoning scraper_alo.py's
 # own equivalent list already documents for its identically-shaped merge):
-# property_type_raw/features/has_elevator/furnished/has_central_heating/
-# agency_name/agency_website are all detail-only (the grid crawl never
+# the spec and agency fields below are all detail-only (the grid crawl never
 # produces them) and best-effort (not every listing's ld+json carries
 # every field), so they get the same merge-not-replace protection
 # description/site_posted_at already have.
@@ -553,7 +546,8 @@ def save_history(history):
 _DETAIL_ONLY_FIELDS = (
     "description", "site_posted_at", "sqm",
     "property_type_raw", "features", "has_elevator", "furnished",
-    "has_central_heating", "agency_name", "agency_website",
+    "has_central_heating", "construction_type", "completion_status",
+    "floor_number", "floor_qualifier", "agency_name", "agency_website",
 )
 
 

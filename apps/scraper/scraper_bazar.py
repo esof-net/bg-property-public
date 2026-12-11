@@ -572,8 +572,10 @@ def save_history(history):
 # there's no competing fresh-grid-value case to preserve a merge-not-
 # replace exception for.
 _DETAIL_ONLY_FIELDS = (
-    "description", "photos", "coords_checked", "lat", "lng", "sqm",
-    "property_type_raw", "construction_type", "floor_number",
+    "description", "photos", "coords_checked", "specs_checked", "lat", "lng", "sqm",
+    "property_type_raw", "construction_type", "floor_number", "floor_qualifier",
+    "completion_status", "built_year", "features", "has_elevator", "furnished",
+    "has_central_heating",
     "agency_name", "agency_website",
 )
 
